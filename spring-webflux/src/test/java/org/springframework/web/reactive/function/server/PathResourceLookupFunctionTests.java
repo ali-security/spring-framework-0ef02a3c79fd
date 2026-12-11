@@ -19,19 +19,31 @@ package org.springframework.web.reactive.function.server;
 import java.io.File;
 import java.io.IOException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.function.Function;
 
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
+
+import static org.junit.Assert.*;
+import static org.mockito.Mockito.*;
 
 /**
  * @author Arjen Poutsma
  */
 public class PathResourceLookupFunctionTests {
+
+	@Rule
+	public final TemporaryFolder temporaryFolder = new TemporaryFolder();
+
 
 	@Test
 	public void normal() throws Exception {
@@ -122,6 +134,85 @@ public class PathResourceLookupFunctionTests {
 						return false;
 					}
 				})
+				.expectComplete()
+				.verify();
+	}
+
+	@Test
+	public void fileSystemResource() throws Exception {
+		FileSystemResource location = createFileSystemLocation();
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", location);
+
+		testResolvedPath(function, "/resources/response.txt", new File(location.getFile(), "response.txt"));
+	}
+
+	@Test
+	public void fileSystemResourceWithEncodedCharacter() throws Exception {
+		FileSystemResource location = createFileSystemLocation();
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", location);
+
+		testResolvedPath(function, "/resources/foo%20bar.txt", new File(location.getFile(), "foo bar.txt"));
+	}
+
+	@Test  // CVE-2024-38816
+	public void fileSystemResourceWithEncodedDuplicateSlashTraversal() throws Exception {
+		FileSystemResource location = createFileSystemLocation();
+		assertTrue(new File(location.getFile(), "../secret.txt").exists());
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", location);
+
+		testInvalidPath(function, "/resources/%2f%2f..%2fsecret.txt");
+		testInvalidPath(function, "/resources/%2F%2F..%2Fsecret.txt");
+		testInvalidPath(function, "/resources/%2f/..%2fsecret.txt");
+	}
+
+	@Test  // CVE-2024-38816
+	public void encodedTraversalIsRejectedBeforeResolvingAgainstLocation() throws Exception {
+		FileSystemResource location = spy(createFileSystemLocation());
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", location);
+
+		// Backslash separators traverse on file systems that accept them (e.g. Windows)
+		testInvalidPath(function, "/resources/%5c%5c..%5csecret.txt");
+		testInvalidPath(function, "/resources/%2f%5c..%5csecret.txt");
+		testInvalidPath(function, "/resources/%2f%2f..%2fsecret.txt");
+
+		verify(location, never()).createRelative(anyString());
+	}
+
+	private FileSystemResource createFileSystemLocation() throws IOException {
+		File root = this.temporaryFolder.newFolder("root");
+		Files.write(new File(root, "secret.txt").toPath(), "secret".getBytes(StandardCharsets.UTF_8));
+		File locationDir = new File(root, "static");
+		assertTrue(locationDir.mkdir());
+		Files.write(new File(locationDir, "response.txt").toPath(), "response".getBytes(StandardCharsets.UTF_8));
+		Files.write(new File(locationDir, "foo bar.txt").toPath(), "foo bar".getBytes(StandardCharsets.UTF_8));
+		return new FileSystemResource(locationDir.getAbsolutePath() + "/");
+	}
+
+	private void testResolvedPath(PathResourceLookupFunction function, String path, File expected) throws Exception {
+		MockServerRequest request = MockServerRequest.builder()
+				.uri(new URI("http://localhost" + path))
+				.build();
+		Mono<Resource> result = function.apply(request);
+		File expectedFile = expected.getCanonicalFile();
+		StepVerifier.create(result)
+				.expectNextMatches(resource -> {
+					try {
+						return expectedFile.equals(resource.getFile().getCanonicalFile());
+					}
+					catch (IOException ex) {
+						return false;
+					}
+				})
+				.expectComplete()
+				.verify();
+	}
+
+	private void testInvalidPath(PathResourceLookupFunction function, String path) throws Exception {
+		MockServerRequest request = MockServerRequest.builder()
+				.uri(new URI("http://localhost" + path))
+				.build();
+		Mono<Resource> result = function.apply(request);
+		StepVerifier.create(result)
 				.expectComplete()
 				.verify();
 	}
